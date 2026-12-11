@@ -1,0 +1,148 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex">
+<title>Readhound rescue</title>
+<style>
+  :root { color-scheme: light dark; --bg: #faf7f2; --card: #fff; --text: #2b2520; --muted: #6b625a; --accent: #b4632a; --ok: #2f7d4f; --bad: #b3261e; }
+  @media (prefers-color-scheme: dark) { :root { --bg: #1b1815; --card: #26221e; --text: #f3ede6; --muted: #b5aa9f; --accent: #e0915a; --ok: #6fcf97; --bad: #f28b82; } }
+  * { box-sizing: border-box; }
+  body { margin: 0; font: 16px/1.5 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; background: var(--bg); color: var(--text); }
+  main { max-width: 34rem; margin: 0 auto; padding: 1.5rem 1rem 3rem; }
+  h1 { font-size: 1.5rem; margin: 0 0 .25rem; }
+  .card { background: var(--card); border-radius: 1rem; padding: 1rem 1.25rem; margin: 1rem 0; box-shadow: 0 1px 3px rgb(0 0 0 / .12); }
+  .muted { color: var(--muted); }
+  .ok { color: var(--ok); font-weight: 600; }
+  .bad { color: var(--bad); font-weight: 600; }
+  button { font: inherit; font-weight: 600; border: 0; border-radius: .75rem; padding: .8rem 1.1rem; width: 100%; margin-top: .6rem; cursor: pointer; background: var(--accent); color: #fff; }
+  button.secondary { background: transparent; color: var(--accent); border: 2px solid var(--accent); }
+  button[hidden] { display: none; }
+  ul { padding-left: 1.2rem; margin: .4rem 0; }
+  ol li { margin-bottom: .4rem; }
+  code { font-size: .9em; }
+</style>
+</head>
+<body>
+<main>
+  <h1>🐶 Readhound rescue</h1>
+  <p class="muted">Readhound used to live at <code>codingbeagle.github.io/readhound</code>. It now lives at <code>readhound.app</code>, and browsers keep each address's data apart. This page runs on the old address, finds the library saved there and turns it into a backup file you can import at readhound.app. It only reads; it never changes or deletes anything.</p>
+
+  <div class="card" id="status"><p>Looking for your old library…</p></div>
+
+  <div class="card" id="actions" hidden>
+    <button id="download">Download backup file</button>
+    <button id="share" class="secondary" hidden>Share backup file</button>
+    <p class="muted" id="saved"></p>
+  </div>
+
+  <div class="card" id="next" hidden>
+    <strong>Then bring it home</strong>
+    <ol>
+      <li>Open Readhound (<code>readhound.app</code>, or your home-screen icon).</li>
+      <li>Go to Profile › Data and choose to import a backup.</li>
+      <li>Pick the file you just saved (<code id="filename"></code>).</li>
+    </ol>
+    <p class="muted">Importing replaces what is in Readhound now with this backup. Keep the file somewhere safe as well.</p>
+  </div>
+</main>
+<script>
+(() => {
+  // Same tables, order and format as Readhound's own JSON backup (src/db/backup.ts).
+  const TABLES = ['works', 'editions', 'authors', 'entries', 'reads', 'sessions', 'lists', 'listItems', 'categories', 'notes', 'goals', 'settings', 'series', 'seriesMembers', 'covers', 'challenges']
+  const DB_NAME = 'readhound'
+  const status = document.getElementById('status')
+  let backup = null
+
+  const esc = (s) => String(s).replace(/[&<>"']/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' })[c])
+  const show = (html) => { status.innerHTML = html }
+
+  /** Opens the existing database without ever creating or upgrading it. */
+  function openExisting() {
+    return new Promise((resolve, reject) => {
+      let req
+      try { req = indexedDB.open(DB_NAME) } catch (e) { reject(e); return }
+      req.onupgradeneeded = () => { req.transaction.abort() } // no database here: don't create one
+      req.onsuccess = () => resolve(req.result)
+      req.onerror = (e) => { e.preventDefault(); resolve(null) }
+      req.onblocked = () => reject(new Error('The database is busy. Close other Readhound tabs and reload this page.'))
+    })
+  }
+
+  function readAll(db) {
+    const names = TABLES.filter((t) => db.objectStoreNames.contains(t))
+    return new Promise((resolve, reject) => {
+      const data = Object.fromEntries(TABLES.map((t) => [t, []]))
+      if (!names.length) { resolve(data); return }
+      const tx = db.transaction(names, 'readonly')
+      for (const name of names) {
+        const r = tx.objectStore(name).getAll()
+        r.onsuccess = () => { data[name] = r.result }
+      }
+      tx.oncomplete = () => resolve(data)
+      tx.onerror = () => reject(tx.error)
+      tx.onabort = () => reject(tx.error || new Error('Reading was interrupted.'))
+    })
+  }
+
+  const filename = () => `readhound-rescue-${new Date().toISOString().slice(0, 10)}.json`
+  const fileBlob = () => new Blob([JSON.stringify(backup)], { type: 'application/json' })
+
+  async function run() {
+    if (!('indexedDB' in window)) { show('<p class="bad">This browser has no storage access here.</p>'); return }
+    const db = await openExisting()
+    if (!db) {
+      show(`<p class="bad">No Readhound library was found at this address in this browser.</p>
+        <p class="muted">Open this page in the same browser you used Readhound in. On an iPhone, apps added to the home screen keep their own storage, which Safari can't see.</p>`)
+      return
+    }
+    const data = await readAll(db)
+    db.close()
+    backup = { format: 'readhound-backup', version: 4, appVersion: 'rescue', exportedAt: new Date().toISOString(), data }
+    const books = data.entries.length
+    if (!books && !data.sessions.length && !data.notes.length) {
+      show('<p class="bad">A Readhound database is here, but it has no books in it.</p>')
+      return
+    }
+    const titleOf = new Map(data.editions.map((e) => [e.id, (e.overrides && e.overrides.title) || e.title]))
+    const sample = data.entries
+      .slice()
+      .sort((a, b) => String(b.statusChangedAt || b.addedAt).localeCompare(String(a.statusChangedAt || a.addedAt)))
+      .slice(0, 5)
+      .map((e) => `<li>${esc(titleOf.get(e.editionId) || 'Untitled')}</li>`)
+      .join('')
+    show(`<p class="ok">Found your old library 🎉</p>
+      <p>${books} books, ${data.reads.length} reads, ${data.sessions.length} reading sessions, ${data.notes.length} notes and quotes, ${data.lists.length} lists.</p>
+      <p class="muted">Most recent:</p><ul>${sample}</ul>`)
+    document.getElementById('actions').hidden = false
+    document.getElementById('filename').textContent = filename()
+    const file = new File([fileBlob()], filename(), { type: 'application/json' })
+    if (navigator.canShare && navigator.canShare({ files: [file] })) document.getElementById('share').hidden = false
+  }
+
+  document.getElementById('download').addEventListener('click', () => {
+    const url = URL.createObjectURL(fileBlob())
+    const a = document.createElement('a')
+    a.href = url
+    a.download = filename()
+    document.body.append(a)
+    a.click()
+    a.remove()
+    setTimeout(() => URL.revokeObjectURL(url), 10000)
+    document.getElementById('saved').textContent = 'Saved to your downloads.'
+    document.getElementById('next').hidden = false
+  })
+
+  document.getElementById('share').addEventListener('click', async () => {
+    try {
+      await navigator.share({ files: [new File([fileBlob()], filename(), { type: 'application/json' })], title: 'Readhound backup' })
+      document.getElementById('next').hidden = false
+    } catch { /* cancelled */ }
+  })
+
+  run().catch((e) => show(`<p class="bad">Something went wrong: ${esc(e && e.message || e)}</p>`))
+})()
+</script>
+</body>
+</html>
